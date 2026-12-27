@@ -24,7 +24,7 @@ Runs 100% locally in your browser using `src/ai/mockEngine.js` with 3 complete 4
 
 ### Live Gemini API Mode
 1. Click the **Settings** gear icon (or the `Demo Mode` pill) in the top navigation bar.
-2. Enter your Google Gemini API key, pick a model (default: `gemini-2.5-flash`), and toggle **Demo Mode** off.
+2. Enter your Google Gemini API key, pick a model (default: `gemini-3.5-flash-lite`, or `gemini-helium`), and toggle **Demo Mode** off.
 3. Click **Save Settings**.
 
 Your API key is stored strictly in your browser’s `localStorage` and sent directly from your browser to Google’s Gemini REST API—no backend or committed secrets are used.

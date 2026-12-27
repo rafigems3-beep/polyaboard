@@ -464,6 +464,8 @@ class PolyaBoardApp {
 
   _saveSettingsForm() {
     const prevIsLive = this._isLiveMode();
+    const prevModel = this.settings.model;
+    const prevKey = this.settings.apiKey;
     const demoMode = Boolean(this.els.demoModeToggle.checked);
     const apiKey = this.els.apiKeyInput.value.trim();
     const customModelRaw = this.els.customModelInput.value.trim();
@@ -494,6 +496,10 @@ class PolyaBoardApp {
     const nowIsLive = this._isLiveMode();
     if (prevIsLive !== nowIsLive) {
       this.loadProblem(this.els.problemSelect.value);
+    } else if (nowIsLive && (prevModel !== model || prevKey !== apiKey) && this.lastFailedAction) {
+      // Automatically retry the blocked turn with the newly selected model or key
+      this.els.chatMessages.querySelectorAll('.pb-error-banner').forEach((el) => el.remove());
+      this.lastFailedAction();
     }
   }
 
@@ -534,7 +540,7 @@ class PolyaBoardApp {
     this.els.chatInput.placeholder = 'Explain your reasoning or answer the question… (Enter to send)';
 
     const runInitialTurn = async () => {
-      this._setBusy(true, this._isLiveMode() ? 'Starting Live Gemini Pólya session…' : 'Setting up whiteboard scenario…');
+      this._setBusy(true, this._isLiveMode() ? `Starting Live Gemini (${this.settings.model})…` : 'Setting up whiteboard scenario…');
       let result;
       if (this._isLiveMode()) {
         result = await this.geminiClient.startProblem(problem.statement, {
@@ -550,7 +556,7 @@ class PolyaBoardApp {
 
       if (!result.ok) {
         this.lastFailedAction = runInitialTurn;
-        this._appendErrorBanner(result.message, result.raw);
+        this._appendErrorBanner(result.message, result.raw, { openSettingsHint: result.openSettingsHint });
         return;
       }
 
@@ -577,17 +583,16 @@ class PolyaBoardApp {
       if (!this._isLiveMode()) {
         this._appendUserBubble(userText);
         this._appendErrorBanner(
-          'Custom problems need a Gemini API key. Open Settings to switch to Live Mode, or select one of the 3 Demo problems.'
+          'Custom problems need a Gemini API key. Open Settings to switch to Live Mode, or select one of the 3 Demo problems.',
+          '',
+          { openSettingsHint: true }
         );
         return;
       }
-      this.customProblemText = userText;
-      this.els.problemStatement.innerHTML = formatSafeProseHtml(userText);
-      renderInlineKatex(this.els.problemStatement);
       this._appendUserBubble(userText);
 
       const startCustom = async () => {
-        this._setBusy(true, 'Analyzing custom problem & building initial whiteboard…');
+        this._setBusy(true, `Analyzing with ${this.settings.model} & building initial whiteboard…`);
         const result = await this.geminiClient.startProblem(userText, {
           apiKey: this.settings.apiKey,
           model: this.settings.model,
@@ -596,9 +601,13 @@ class PolyaBoardApp {
         if (result.aborted) return;
         if (!result.ok) {
           this.lastFailedAction = startCustom;
-          this._appendErrorBanner(result.message, result.raw);
+          this._appendErrorBanner(result.message, result.raw, { openSettingsHint: result.openSettingsHint });
           return;
         }
+        // Commit custom problem banner only after initial turn succeeds
+        this.customProblemText = userText;
+        this.els.problemStatement.innerHTML = formatSafeProseHtml(userText);
+        renderInlineKatex(this.els.problemStatement);
         this.lastFailedAction = null;
         await this._applyTutorResponse(result.data);
       };
@@ -613,7 +622,7 @@ class PolyaBoardApp {
       this._setBusy(
         true,
         this._isLiveMode()
-          ? 'Consulting Gemini Socratic Tutor…'
+          ? `Consulting Gemini (${this.settings.model})…`
           : 'Evaluating your reasoning & updating whiteboard…'
       );
 
@@ -635,7 +644,7 @@ class PolyaBoardApp {
 
       if (!result.ok) {
         this.lastFailedAction = executeTurn;
-        this._appendErrorBanner(result.message, result.raw);
+        this._appendErrorBanner(result.message, result.raw, { openSettingsHint: result.openSettingsHint });
         return;
       }
 
@@ -785,9 +794,9 @@ class PolyaBoardApp {
 
   /**
    * Displays a non-destructive inline error banner with a working Retry button
-   * whenever JSON parsing or the Gemini network request fails.
+   * (and optional Settings shortcut) whenever JSON parsing or the Gemini request fails.
    */
-  _appendErrorBanner(message, rawPayload = '') {
+  _appendErrorBanner(message, rawPayload = '', { openSettingsHint = false } = {}) {
     // Remove any stale error banner first
     this.els.chatMessages.querySelectorAll('.pb-error-banner').forEach((el) => el.remove());
 
@@ -796,19 +805,32 @@ class PolyaBoardApp {
       'pb-error-banner chat-bubble-enter rounded-xl border border-rose-200 bg-rose-50/95 p-3.5 text-xs text-rose-900 space-y-2';
 
     const top = document.createElement('div');
-    top.className = 'flex items-start justify-between gap-2';
+    top.className = 'flex items-start justify-between gap-2.5';
 
     const msgWrap = document.createElement('div');
-    msgWrap.className = 'space-y-1';
-    msgWrap.innerHTML = `<div class="font-semibold text-rose-800">Tutor Response Error</div><p class="text-rose-700 leading-relaxed"></p>`;
+    msgWrap.className = 'space-y-1 min-w-0';
+    msgWrap.innerHTML = `<div class="font-semibold text-rose-800">Tutor Response Error</div><p class="text-rose-700 leading-relaxed break-words"></p>`;
     msgWrap.querySelector('p').textContent = message;
     top.appendChild(msgWrap);
+
+    const actions = document.createElement('div');
+    actions.className = 'flex items-center gap-1.5 shrink-0';
+
+    if (openSettingsHint) {
+      const settingsShortcut = document.createElement('button');
+      settingsShortcut.type = 'button';
+      settingsShortcut.className =
+        'px-2.5 py-1.5 rounded-lg bg-white hover:bg-rose-100 text-rose-800 border border-rose-300 font-semibold text-xs transition cursor-pointer';
+      settingsShortcut.textContent = 'Settings';
+      settingsShortcut.addEventListener('click', () => this.openSettingsModal());
+      actions.appendChild(settingsShortcut);
+    }
 
     if (this.lastFailedAction) {
       const retryBtn = document.createElement('button');
       retryBtn.type = 'button';
       retryBtn.className =
-        'shrink-0 px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-semibold text-xs transition cursor-pointer';
+        'px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-semibold text-xs transition cursor-pointer';
       retryBtn.textContent = 'Retry';
       retryBtn.addEventListener('click', () => {
         banner.remove();
@@ -816,7 +838,11 @@ class PolyaBoardApp {
           this.lastFailedAction();
         }
       });
-      top.appendChild(retryBtn);
+      actions.appendChild(retryBtn);
+    }
+
+    if (actions.childElementCount > 0) {
+      top.appendChild(actions);
     }
 
     banner.appendChild(top);

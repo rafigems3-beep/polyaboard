@@ -11,18 +11,20 @@ const STORAGE_KEYS = {
   ACTIVE_PROBLEM: 'polyaboard_active_problem',
 };
 
-export const DEFAULT_MODEL = 'gemini-2.5-flash';
+export const DEFAULT_MODEL = 'gemini-3.5-flash-lite';
 
 export const AVAILABLE_MODELS = [
-  { id: 'gemini-2.5-flash', label: 'gemini-2.5-flash (Default)' },
-  { id: 'gemini-2.5-flash-lite', label: 'gemini-2.5-flash-lite' },
-  { id: 'gemini-2.5-pro', label: 'gemini-2.5-pro' },
+  { id: 'gemini-3.5-flash-lite', label: 'gemini-3.5-flash-lite (Default · Fast)' },
+  { id: 'gemini-helium', label: 'gemini-helium (Smart General)' },
+  { id: 'gemini-3.1-flash-lite', label: 'gemini-3.1-flash-lite (Ultra-Fast)' },
   { id: 'gemini-flash-latest', label: 'gemini-flash-latest' },
   { id: 'gemini-flash-lite-latest', label: 'gemini-flash-lite-latest' },
   { id: 'gemini-3.5-flash', label: 'gemini-3.5-flash' },
   { id: 'gemini-3.8-flash', label: 'gemini-3.8-flash' },
-  { id: 'gemini-3.1-pro-preview', label: 'gemini-3.1-pro-preview' },
   { id: 'gemini-4-hydrogen', label: 'gemini-4-hydrogen' },
+  { id: 'gemini-3.1-pro-preview', label: 'gemini-3.1-pro-preview (Paid Quota)' },
+  { id: 'gemini-4-neon', label: 'gemini-4-neon (Paid Quota)' },
+  { id: 'gemini-4-carbon', label: 'gemini-4-carbon (Paid Quota)' },
 ];
 
 /**
@@ -46,9 +48,22 @@ const NON_CHAT_MODEL_SUBSTRINGS = [
   'veo',
   'bison',
   'gecko',
+  'omni',
+  'deep-research',
+  'customtools',
+  '-live',
+  'genie',
 ];
 
-const REMOVED_MODEL_IDS = new Set(['gemini-2.0-flash', 'gemini-2.0-flash-exp', 'gemini-2.0-flash-001']);
+/**
+ * Deprecated Gemini model prefixes that return HTTP 404 for new API keys.
+ */
+const DEPRECATED_MODEL_PREFIXES = [
+  'gemini-1.5-',
+  'gemini-2.0-',
+  'gemini-2.5-',
+  'gemini-4-argon',
+];
 
 export const DEFAULT_SETTINGS = {
   apiKey: '',
@@ -69,6 +84,12 @@ export function normalizeModelId(model, fallback = DEFAULT_MODEL) {
   return cleaned || fallback;
 }
 
+export function isDeprecatedModelId(rawModelId) {
+  const lower = normalizeModelId(rawModelId, '').toLowerCase();
+  if (!lower) return false;
+  return DEPRECATED_MODEL_PREFIXES.some((prefix) => lower.startsWith(prefix));
+}
+
 /**
  * Returns true if a model ID (and optional supportedGenerationMethods list)
  * should appear in the PolyaBoard chat/JSON model dropdown.
@@ -78,7 +99,7 @@ export function isAllowedChatModel(rawModelId, supportedGenerationMethods = null
   if (!id) return false;
 
   const lower = id.toLowerCase();
-  if (REMOVED_MODEL_IDS.has(lower) || lower.startsWith('gemini-2.0-flash')) {
+  if (isDeprecatedModelId(lower)) {
     return false;
   }
 
@@ -139,8 +160,8 @@ export function setApiKey(apiKey) {
 export function getModel() {
   const saved = safeGetItem(STORAGE_KEYS.MODEL);
   const normalized = normalizeModelId(saved, DEFAULT_MODEL);
-  // Migrate away from removed legacy gemini-2.0-flash automatically
-  if (REMOVED_MODEL_IDS.has(normalized.toLowerCase()) || normalized.toLowerCase().startsWith('gemini-2.0-flash')) {
+  // Auto-migrate away from retired/deprecated gemini-2.5-* and gemini-2.0-* models
+  if (isDeprecatedModelId(normalized)) {
     safeSetItem(STORAGE_KEYS.MODEL, DEFAULT_MODEL);
     return DEFAULT_MODEL;
   }
@@ -149,7 +170,7 @@ export function getModel() {
 
 export function setModel(model) {
   const normalized = normalizeModelId(model, DEFAULT_MODEL);
-  const finalModel = REMOVED_MODEL_IDS.has(normalized.toLowerCase()) ? DEFAULT_MODEL : normalized;
+  const finalModel = isDeprecatedModelId(normalized) ? DEFAULT_MODEL : normalized;
   safeSetItem(STORAGE_KEYS.MODEL, finalModel);
 }
 

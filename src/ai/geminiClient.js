@@ -1,9 +1,9 @@
 /**
  * Direct REST Gemini API client for PolyaBoard.
  * Maintains multi-turn conversation history, enforces JSON structured output
- * via `generationConfig.responseMimeType = "application/json"`, normalizes
- * model IDs cleanly (never doubling `models/`), and provides a filtered
- * auto-refresh model loader for chat/JSON models.
+ * via `generationConfig.responseMimeType = "application/json"`, strips thinking
+ * parts cleanly, normalizes model IDs (never doubling `models/`), and provides
+ * a filtered auto-refresh model loader for chat/JSON models.
  */
 
 import { POLYA_SYSTEM_PROMPT } from './systemPrompt.js';
@@ -28,9 +28,9 @@ export function buildGenerateContentUrl(model, apiKey = '') {
 }
 
 /**
- * Filters a raw list of Gemini API model descriptors so only chat/JSON
+ * Filters a raw list of Gemini API model descriptors so only active chat/JSON
  * text models remain (excluding tts, image, nano-banana, lyria, transcribe,
- * robotics, computer-use, antigravity, gemini-2.0-flash, and non-generateContent models).
+ * robotics, computer-use, antigravity, deprecated 2.5/2.0 models, and non-generateContent models).
  */
 export function filterDiscoveredModels(rawModels = []) {
   const seen = new Set();
@@ -47,7 +47,7 @@ export function filterDiscoveredModels(rawModels = []) {
     seen.add(modelId);
     filtered.push({
       id: modelId,
-      label: modelId === DEFAULT_MODEL ? `${modelId} (Default)` : modelId,
+      label: modelId === DEFAULT_MODEL ? `${modelId} (Default · Fast)` : modelId,
     });
   }
 
@@ -135,10 +135,10 @@ export class GeminiClient {
   async startProblem(problemStatement, { apiKey, model = DEFAULT_MODEL }) {
     this.reset();
     const seedPrompt = [
-      'Start a new Socratic tutoring session for the following engineering problem.',
-      'Begin in the UNDERSTAND stage with scaffolding_level 0, draw the initial problem setup on the whiteboard, and ask ONE focused opening question without giving away any solution steps.',
+      'Start a new Socratic tutoring session for the following user message or engineering problem.',
+      'Begin in the UNDERSTAND stage with scaffolding_level 0, match the user language, draw an appropriate initial whiteboard setup, and ask ONE focused opening question without giving away any solution steps.',
       '',
-      `Problem: ${problemStatement}`,
+      `User input: ${problemStatement}`,
     ].join('\n');
 
     return this.sendMessage(seedPrompt, { apiKey, model });
@@ -154,6 +154,7 @@ export class GeminiClient {
       return {
         ok: false,
         errorType: 'missing_key',
+        openSettingsHint: true,
         message: 'No Gemini API key configured. Open Settings to enter an API key or switch to Demo Mode.',
       };
     }
@@ -178,7 +179,7 @@ export class GeminiClient {
       generationConfig: {
         responseMimeType: 'application/json',
         temperature: 0.35,
-        maxOutputTokens: 2048,
+        maxOutputTokens: 8192,
       },
     };
 
@@ -219,26 +220,45 @@ export class GeminiClient {
     if (!response.ok) {
       const apiErrMsg = jsonEnvelope?.error?.message || `HTTP ${response.status} error`;
       let friendly = apiErrMsg;
+      let openSettingsHint = false;
+
       if (response.status === 400 && /api key/i.test(apiErrMsg)) {
         friendly = 'Invalid Gemini API key. Check your key in Settings and retry.';
+        openSettingsHint = true;
       } else if (response.status === 401 || response.status === 403) {
         friendly = `Authentication rejected (${response.status}): ${apiErrMsg}`;
+        openSettingsHint = true;
       } else if (response.status === 429) {
-        friendly = 'Gemini API rate limit reached (429). Wait a moment and click Retry.';
+        friendly = `Quota limit reached for "${modelId}" (HTTP 429). Try switching to "gemini-3.5-flash-lite" or "gemini-helium" in Settings, or wait a moment and Retry.`;
+        openSettingsHint = true;
+      } else if (response.status === 503) {
+        friendly = `Model "${modelId}" is temporarily experiencing high demand (HTTP 503). Click Retry or switch to "gemini-3.5-flash-lite" / "gemini-3.1-flash-lite" in Settings.`;
+        openSettingsHint = true;
       } else if (response.status === 404) {
-        friendly = `Selected model "${modelId}" was not found. Choose another model in Settings.`;
+        const retiredHint = /no longer available to new users/i.test(apiErrMsg)
+          ? `Model "${modelId}" is no longer available to new API keys. Switch to "gemini-3.5-flash-lite" or "gemini-helium" in Settings.`
+          : `Model "${modelId}" was not found (404): ${apiErrMsg}`;
+        friendly = retiredHint;
+        openSettingsHint = true;
       }
+
       return {
         ok: false,
         errorType: 'api',
         status: response.status,
+        openSettingsHint,
         message: friendly,
       };
     }
 
     const parts = jsonEnvelope?.candidates?.[0]?.content?.parts;
+    // Exclude model thinking parts (`part.thought === true`) so JSON parsing stays clean
     const rawText = Array.isArray(parts)
-      ? parts.map((p) => p.text || '').join('\n').trim()
+      ? parts
+          .filter((p) => !p?.thought && typeof p?.text === 'string')
+          .map((p) => p.text)
+          .join('\n')
+          .trim()
       : '';
 
     if (!rawText) {
