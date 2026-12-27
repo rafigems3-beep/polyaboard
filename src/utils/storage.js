@@ -11,19 +11,91 @@ const STORAGE_KEYS = {
   ACTIVE_PROBLEM: 'polyaboard_active_problem',
 };
 
+export const DEFAULT_MODEL = 'gemini-2.5-flash';
+
 export const AVAILABLE_MODELS = [
-  { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash (Recommended)' },
-  { id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro (Deep Reasoning)' },
-  { id: 'gemini-2.0-flash', label: 'Gemini 2.0 Flash' },
+  { id: 'gemini-2.5-flash', label: 'gemini-2.5-flash (Default)' },
+  { id: 'gemini-2.5-flash-lite', label: 'gemini-2.5-flash-lite' },
+  { id: 'gemini-2.5-pro', label: 'gemini-2.5-pro' },
+  { id: 'gemini-flash-latest', label: 'gemini-flash-latest' },
+  { id: 'gemini-flash-lite-latest', label: 'gemini-flash-lite-latest' },
+  { id: 'gemini-3.5-flash', label: 'gemini-3.5-flash' },
+  { id: 'gemini-3.8-flash', label: 'gemini-3.8-flash' },
+  { id: 'gemini-3.1-pro-preview', label: 'gemini-3.1-pro-preview' },
+  { id: 'gemini-4-hydrogen', label: 'gemini-4-hydrogen' },
 ];
+
+/**
+ * Substrings excluded from auto-refreshed model dropdowns so only chat/JSON text models appear.
+ */
+export const EXCLUDED_MODEL_SUBSTRINGS = [
+  'tts',
+  'image',
+  'nano-banana',
+  'lyria',
+  'transcribe',
+  'robotics',
+  'computer-use',
+  'antigravity',
+];
+
+const NON_CHAT_MODEL_SUBSTRINGS = [
+  'embedding',
+  'aqa',
+  'imagen',
+  'veo',
+  'bison',
+  'gecko',
+];
+
+const REMOVED_MODEL_IDS = new Set(['gemini-2.0-flash', 'gemini-2.0-flash-exp', 'gemini-2.0-flash-001']);
 
 export const DEFAULT_SETTINGS = {
   apiKey: '',
-  model: 'gemini-2.5-flash',
+  model: DEFAULT_MODEL,
   demoMode: true,
   showReasoning: false,
   activeProblemId: 'inclined-plane',
 };
+
+/**
+ * Normalizes a model identifier by trimming whitespace and stripping any leading
+ * `models/` prefix(es) so API URLs never double `models/`.
+ */
+export function normalizeModelId(model, fallback = DEFAULT_MODEL) {
+  const raw = typeof model === 'string' ? model.trim() : '';
+  if (!raw) return fallback;
+  const cleaned = raw.replace(/^\/+/, '').replace(/^(?:models\/)+/i, '').trim();
+  return cleaned || fallback;
+}
+
+/**
+ * Returns true if a model ID (and optional supportedGenerationMethods list)
+ * should appear in the PolyaBoard chat/JSON model dropdown.
+ */
+export function isAllowedChatModel(rawModelId, supportedGenerationMethods = null) {
+  const id = normalizeModelId(rawModelId, '');
+  if (!id) return false;
+
+  const lower = id.toLowerCase();
+  if (REMOVED_MODEL_IDS.has(lower) || lower.startsWith('gemini-2.0-flash')) {
+    return false;
+  }
+
+  for (const blocked of EXCLUDED_MODEL_SUBSTRINGS) {
+    if (lower.includes(blocked)) return false;
+  }
+
+  for (const nonChat of NON_CHAT_MODEL_SUBSTRINGS) {
+    if (lower.includes(nonChat)) return false;
+  }
+
+  if (Array.isArray(supportedGenerationMethods) && !supportedGenerationMethods.includes('generateContent')) {
+    return false;
+  }
+
+  return true;
+}
 
 const memoryFallback = new Map();
 
@@ -66,12 +138,19 @@ export function setApiKey(apiKey) {
 
 export function getModel() {
   const saved = safeGetItem(STORAGE_KEYS.MODEL);
-  return saved && saved.trim() ? saved.trim() : DEFAULT_SETTINGS.model;
+  const normalized = normalizeModelId(saved, DEFAULT_MODEL);
+  // Migrate away from removed legacy gemini-2.0-flash automatically
+  if (REMOVED_MODEL_IDS.has(normalized.toLowerCase()) || normalized.toLowerCase().startsWith('gemini-2.0-flash')) {
+    safeSetItem(STORAGE_KEYS.MODEL, DEFAULT_MODEL);
+    return DEFAULT_MODEL;
+  }
+  return normalized;
 }
 
 export function setModel(model) {
-  const cleaned = typeof model === 'string' && model.trim() ? model.trim() : DEFAULT_SETTINGS.model;
-  safeSetItem(STORAGE_KEYS.MODEL, cleaned);
+  const normalized = normalizeModelId(model, DEFAULT_MODEL);
+  const finalModel = REMOVED_MODEL_IDS.has(normalized.toLowerCase()) ? DEFAULT_MODEL : normalized;
+  safeSetItem(STORAGE_KEYS.MODEL, finalModel);
 }
 
 export function isDemoMode() {

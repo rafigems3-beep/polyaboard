@@ -5,16 +5,20 @@
  */
 
 import { STARTER_PROBLEMS, getStarterProblem } from './ai/systemPrompt.js';
-import { GeminiClient } from './ai/geminiClient.js';
+import { GeminiClient, fetchAvailableChatModels } from './ai/geminiClient.js';
 import { MockEngine } from './ai/mockEngine.js';
 import { WhiteboardManager } from './whiteboard/whiteboardManager.js';
 import { VALID_STAGES } from './utils/jsonParser.js';
 import {
   AVAILABLE_MODELS,
+  DEFAULT_MODEL,
+  normalizeModelId,
   getSettings,
   saveSettings,
   clearApiKey,
 } from './utils/storage.js';
+
+const CUSTOM_MODEL_SENTINEL = '__custom__';
 
 const STAGE_BADGE_STYLES = {
   UNDERSTAND: 'bg-indigo-50 text-indigo-700 border-indigo-200',
@@ -83,6 +87,9 @@ class PolyaBoardApp {
     this.allStagesVerified = false;
     this.lastFailedAction = null;
     this.customProblemText = '';
+    this.discoveredModels = [];
+    this.lastRefreshedKey = '';
+    this.modelRefreshAbort = null;
 
     this.els = this._queryElements();
     this.whiteboard = new WhiteboardManager({
@@ -148,6 +155,9 @@ class PolyaBoardApp {
       apiKeyInput: document.getElementById('api-key-input'),
       toggleKeyVisibility: document.getElementById('toggle-key-visibility'),
       modelSelect: document.getElementById('model-select'),
+      customModelInput: document.getElementById('custom-model-input'),
+      refreshModelsBtn: document.getElementById('refresh-models-btn'),
+      modelRefreshStatus: document.getElementById('model-refresh-status'),
       clearKeyBtn: document.getElementById('clear-key-btn'),
       settingsError: document.getElementById('settings-error'),
     };
@@ -166,13 +176,116 @@ class PolyaBoardApp {
     customOpt.textContent = 'Custom Problem (Type Your Own)';
     this.els.problemSelect.appendChild(customOpt);
 
-    this.els.modelSelect.innerHTML = '';
+    this._renderModelDropdown(this.settings.model);
+  }
+
+  _renderModelDropdown(selectedModelId = DEFAULT_MODEL) {
+    const normalized = normalizeModelId(selectedModelId, DEFAULT_MODEL);
+    const merged = [];
+    const seen = new Set();
+
+    // Always include the verified text models first in curated order
     for (const m of AVAILABLE_MODELS) {
+      if (!seen.has(m.id)) {
+        seen.add(m.id);
+        merged.push(m);
+      }
+    }
+
+    // Append any additional filtered chat/JSON models discovered via live refresh
+    for (const m of this.discoveredModels) {
+      if (!seen.has(m.id)) {
+        seen.add(m.id);
+        merged.push(m);
+      }
+    }
+
+    this.els.modelSelect.innerHTML = '';
+    for (const m of merged) {
       const opt = document.createElement('option');
       opt.value = m.id;
       opt.textContent = m.label;
       this.els.modelSelect.appendChild(opt);
     }
+
+    const customOption = document.createElement('option');
+    customOption.value = CUSTOM_MODEL_SENTINEL;
+    customOption.textContent = 'Custom model ID…';
+    this.els.modelSelect.appendChild(customOption);
+
+    if (seen.has(normalized)) {
+      this.els.modelSelect.value = normalized;
+      this.els.customModelInput.value = '';
+    } else {
+      this.els.modelSelect.value = CUSTOM_MODEL_SENTINEL;
+      this.els.customModelInput.value = normalized;
+    }
+  }
+
+  _setModelRefreshStatus(text, tone = 'muted') {
+    if (!this.els.modelRefreshStatus) return;
+    if (!text) {
+      this.els.modelRefreshStatus.classList.add('hidden');
+      this.els.modelRefreshStatus.textContent = '';
+      return;
+    }
+    const toneClass =
+      tone === 'error'
+        ? 'text-rose-600'
+        : tone === 'success'
+          ? 'text-emerald-600'
+          : 'text-slate-500';
+    this.els.modelRefreshStatus.className = `mt-1 text-[11px] ${toneClass}`;
+    this.els.modelRefreshStatus.textContent = text;
+  }
+
+  async _refreshModels({ silent = false } = {}) {
+    const apiKey = this.els.apiKeyInput.value.trim();
+    if (!apiKey) {
+      if (!silent) {
+        this._setModelRefreshStatus('Enter an API key above to refresh models from Gemini.', 'error');
+      }
+      return;
+    }
+
+    if (this.modelRefreshAbort) {
+      this.modelRefreshAbort.abort();
+    }
+    this.modelRefreshAbort = new AbortController();
+
+    this.els.refreshModelsBtn.disabled = true;
+    if (!silent) {
+      this._setModelRefreshStatus('Loading chat/JSON models from Gemini API…', 'muted');
+    }
+
+    const currentTypedCustom = this.els.customModelInput.value.trim();
+    const currentSelection = currentTypedCustom
+      ? normalizeModelId(currentTypedCustom, DEFAULT_MODEL)
+      : this.els.modelSelect.value === CUSTOM_MODEL_SENTINEL
+        ? this.settings.model
+        : this.els.modelSelect.value;
+
+    const result = await fetchAvailableChatModels(apiKey, {
+      signal: this.modelRefreshAbort.signal,
+    });
+    this.els.refreshModelsBtn.disabled = false;
+
+    if (result.aborted) return;
+
+    if (!result.ok) {
+      if (!silent) {
+        this._setModelRefreshStatus(`Refresh failed: ${result.error}`, 'error');
+      }
+      return;
+    }
+
+    this.discoveredModels = result.models;
+    this.lastRefreshedKey = apiKey;
+    this._renderModelDropdown(currentSelection);
+    this._setModelRefreshStatus(
+      `Synced ${result.models.length} chat/JSON models (non-chat models filtered out).`,
+      'success'
+    );
   }
 
   _bindEvents() {
@@ -245,6 +358,31 @@ class PolyaBoardApp {
         this.els.demoModeToggle.checked = false;
       }
       this.els.settingsError.classList.add('hidden');
+      this._setModelRefreshStatus('');
+    });
+
+    // Sync model dropdown and custom model ID input
+    this.els.modelSelect.addEventListener('change', () => {
+      if (this.els.modelSelect.value === CUSTOM_MODEL_SENTINEL) {
+        this.els.customModelInput.focus();
+      } else {
+        this.els.customModelInput.value = '';
+      }
+      this.els.settingsError.classList.add('hidden');
+    });
+
+    this.els.customModelInput.addEventListener('input', () => {
+      const val = this.els.customModelInput.value.trim();
+      if (val) {
+        this.els.modelSelect.value = CUSTOM_MODEL_SENTINEL;
+      } else if (this.els.modelSelect.value === CUSTOM_MODEL_SENTINEL) {
+        this.els.modelSelect.value = DEFAULT_MODEL;
+      }
+      this.els.settingsError.classList.add('hidden');
+    });
+
+    this.els.refreshModelsBtn.addEventListener('click', () => {
+      this._refreshModels({ silent: false });
     });
 
     this.els.demoModeToggle.addEventListener('change', () => {
@@ -254,8 +392,12 @@ class PolyaBoardApp {
     this.els.clearKeyBtn.addEventListener('click', () => {
       clearApiKey();
       this.settings = getSettings();
+      this.discoveredModels = [];
+      this.lastRefreshedKey = '';
       this.els.apiKeyInput.value = '';
       this.els.demoModeToggle.checked = true;
+      this._renderModelDropdown(this.settings.model);
+      this._setModelRefreshStatus('');
       this.els.settingsError.classList.add('hidden');
       this._syncUiFromSettings();
     });
@@ -281,7 +423,7 @@ class PolyaBoardApp {
       this.els.modeBadge.className =
         'inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold border bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100/80 transition cursor-pointer whitespace-nowrap';
       this.els.modeBadgeDot.className = 'w-2 h-2 rounded-full bg-emerald-500';
-      this.els.modeBadgeText.textContent = `Live Gemini (${model.replace('gemini-', '')})`;
+      this.els.modeBadgeText.textContent = `Live Gemini (${model.replace(/^gemini-/, '')})`;
     } else {
       this.els.modeBadge.className =
         'inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold border bg-amber-50 text-amber-800 border-amber-200 hover:bg-amber-100/80 transition cursor-pointer whitespace-nowrap';
@@ -300,13 +442,23 @@ class PolyaBoardApp {
     this.els.apiKeyInput.value = this.settings.apiKey;
     this.els.apiKeyInput.type = 'password';
     this.els.toggleKeyVisibility.textContent = 'Show';
-    this.els.modelSelect.value = this.settings.model;
+    this._renderModelDropdown(this.settings.model);
+    this._setModelRefreshStatus('');
     this.els.settingsError.classList.add('hidden');
     this.els.settingsModal.classList.remove('hidden');
     this.els.apiKeyInput.focus();
+
+    // Auto-refresh filtered chat/JSON models once per saved key
+    if (this.settings.apiKey && this.settings.apiKey !== this.lastRefreshedKey) {
+      this._refreshModels({ silent: true });
+    }
   }
 
   closeSettingsModal() {
+    if (this.modelRefreshAbort) {
+      this.modelRefreshAbort.abort();
+      this.modelRefreshAbort = null;
+    }
     this.els.settingsModal.classList.add('hidden');
   }
 
@@ -314,7 +466,8 @@ class PolyaBoardApp {
     const prevIsLive = this._isLiveMode();
     const demoMode = Boolean(this.els.demoModeToggle.checked);
     const apiKey = this.els.apiKeyInput.value.trim();
-    const model = this.els.modelSelect.value || 'gemini-2.5-flash';
+    const customModelRaw = this.els.customModelInput.value.trim();
+    const selectVal = this.els.modelSelect.value;
 
     if (!demoMode && !apiKey) {
       this.els.settingsError.textContent =
@@ -322,6 +475,17 @@ class PolyaBoardApp {
       this.els.settingsError.classList.remove('hidden');
       return;
     }
+
+    if (selectVal === CUSTOM_MODEL_SENTINEL && !customModelRaw) {
+      this.els.settingsError.textContent =
+        'Enter a custom model ID or select one of the verified models from the dropdown.';
+      this.els.settingsError.classList.remove('hidden');
+      this.els.customModelInput.focus();
+      return;
+    }
+
+    const rawModel = customModelRaw || selectVal || DEFAULT_MODEL;
+    const model = normalizeModelId(rawModel, DEFAULT_MODEL);
 
     this.settings = saveSettings({ demoMode, apiKey, model });
     this._syncUiFromSettings();

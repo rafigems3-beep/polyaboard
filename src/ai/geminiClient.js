@@ -1,14 +1,115 @@
 /**
  * Direct REST Gemini API client for PolyaBoard.
  * Maintains multi-turn conversation history, enforces JSON structured output
- * via `generationConfig.responseMimeType = "application/json"`, and validates
- * responses through `parsePolyaResponse`.
+ * via `generationConfig.responseMimeType = "application/json"`, normalizes
+ * model IDs cleanly (never doubling `models/`), and provides a filtered
+ * auto-refresh model loader for chat/JSON models.
  */
 
 import { POLYA_SYSTEM_PROMPT } from './systemPrompt.js';
 import { parsePolyaResponse } from '../utils/jsonParser.js';
+import {
+  DEFAULT_MODEL,
+  normalizeModelId,
+  isAllowedChatModel,
+} from '../utils/storage.js';
 
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta/models';
+
+/**
+ * Builds the canonical Gemini REST generateContent endpoint for a model ID,
+ * ensuring `models/` is never doubled.
+ */
+export function buildGenerateContentUrl(model, apiKey = '') {
+  const modelId = normalizeModelId(model, DEFAULT_MODEL);
+  const base = `${GEMINI_API_BASE}/${encodeURIComponent(modelId)}:generateContent`;
+  const trimmedKey = (apiKey || '').trim();
+  return trimmedKey ? `${base}?key=${encodeURIComponent(trimmedKey)}` : base;
+}
+
+/**
+ * Filters a raw list of Gemini API model descriptors so only chat/JSON
+ * text models remain (excluding tts, image, nano-banana, lyria, transcribe,
+ * robotics, computer-use, antigravity, gemini-2.0-flash, and non-generateContent models).
+ */
+export function filterDiscoveredModels(rawModels = []) {
+  const seen = new Set();
+  const filtered = [];
+
+  for (const item of rawModels) {
+    const rawName = typeof item === 'string' ? item : item?.name;
+    const methods = typeof item === 'object' && item ? item.supportedGenerationMethods : null;
+    const modelId = normalizeModelId(rawName, '');
+
+    if (!modelId || seen.has(modelId)) continue;
+    if (!isAllowedChatModel(modelId, methods)) continue;
+
+    seen.add(modelId);
+    filtered.push({
+      id: modelId,
+      label: modelId === DEFAULT_MODEL ? `${modelId} (Default)` : modelId,
+    });
+  }
+
+  return filtered;
+}
+
+/**
+ * Fetches available chat/JSON models from the Gemini API and applies strict filtering.
+ */
+export async function fetchAvailableChatModels(apiKey, { signal } = {}) {
+  const trimmedKey = (apiKey || '').trim();
+  if (!trimmedKey) {
+    return { ok: false, error: 'Enter a Gemini API key to refresh live models.' };
+  }
+
+  const collected = [];
+  let pageToken = '';
+  const maxPages = 3;
+
+  try {
+    for (let page = 0; page < maxPages; page++) {
+      const params = new URLSearchParams({
+        pageSize: '100',
+        key: trimmedKey,
+      });
+      if (pageToken) {
+        params.set('pageToken', pageToken);
+      }
+
+      const res = await fetch(`${GEMINI_API_BASE}?${params.toString()}`, {
+        method: 'GET',
+        signal,
+      });
+
+      const body = await res.json().catch(() => null);
+      if (!res.ok) {
+        const msg = body?.error?.message || `HTTP ${res.status} while loading models.`;
+        return { ok: false, error: msg };
+      }
+
+      if (Array.isArray(body?.models)) {
+        collected.push(...body.models);
+      }
+
+      pageToken = body?.nextPageToken || '';
+      if (!pageToken) break;
+    }
+
+    return {
+      ok: true,
+      models: filterDiscoveredModels(collected),
+    };
+  } catch (err) {
+    if (err?.name === 'AbortError') {
+      return { ok: false, aborted: true, error: 'Model refresh cancelled.' };
+    }
+    return {
+      ok: false,
+      error: err?.message || 'Unable to load models from Gemini API.',
+    };
+  }
+}
 
 export class GeminiClient {
   constructor() {
@@ -31,7 +132,7 @@ export class GeminiClient {
   /**
    * Starts a new engineering problem in Live Gemini mode.
    */
-  async startProblem(problemStatement, { apiKey, model = 'gemini-2.5-flash' }) {
+  async startProblem(problemStatement, { apiKey, model = DEFAULT_MODEL }) {
     this.reset();
     const seedPrompt = [
       'Start a new Socratic tutoring session for the following engineering problem.',
@@ -47,7 +148,7 @@ export class GeminiClient {
    * Sends a user turn with full multi-turn conversation history to Gemini REST API.
    * Does not mutate committed history on failure, allowing clean retry.
    */
-  async sendMessage(userText, { apiKey, model = 'gemini-2.5-flash' }) {
+  async sendMessage(userText, { apiKey, model = DEFAULT_MODEL }) {
     const trimmedKey = (apiKey || '').trim();
     if (!trimmedKey) {
       return {
@@ -60,13 +161,14 @@ export class GeminiClient {
     this.abortPending();
     this.abortController = new AbortController();
 
+    const modelId = normalizeModelId(model, DEFAULT_MODEL);
     const candidateUserTurn = {
       role: 'user',
       parts: [{ text: userText }],
     };
 
     const contents = [...this.history, candidateUserTurn];
-    const endpoint = `${GEMINI_API_BASE}/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(trimmedKey)}`;
+    const endpoint = buildGenerateContentUrl(modelId, trimmedKey);
 
     const requestBody = {
       systemInstruction: {
@@ -124,7 +226,7 @@ export class GeminiClient {
       } else if (response.status === 429) {
         friendly = 'Gemini API rate limit reached (429). Wait a moment and click Retry.';
       } else if (response.status === 404) {
-        friendly = `Selected model "${model}" was not found. Choose another model in Settings.`;
+        friendly = `Selected model "${modelId}" was not found. Choose another model in Settings.`;
       }
       return {
         ok: false,
